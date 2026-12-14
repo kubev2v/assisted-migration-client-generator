@@ -1,14 +1,15 @@
 # Reusable workflow: PR Welcome Comment with Label Checkboxes
 #
 # Posts a welcome comment when a non-draft PR is opened (including forks),
-# with checkboxes that add/remove labels when toggled.
+# with checkboxes that add/remove labels when toggled. A separate comment lists
+# Jira tickets and refreshes on PR edits and new commits. Optionally links the PR in Jira.
 #
 # Usage — add this to each consuming repo as .github/workflows/pr-welcome.yml:
 #
 #   name: PR Welcome
 #   on:
 #     pull_request_target:
-#       types: [opened, ready_for_review]
+#       types: [opened, ready_for_review, edited, synchronize, reopened]
 #     issue_comment:
 #       types: [edited]
 #   jobs:
@@ -16,6 +17,10 @@
 #       uses: kubev2v/migration-planner-workflows/.github/workflows/pr-welcome.yml@main
 #       with:
 #         skip-authors: '["dependabot[bot]"]'  # optional
+#       secrets:
+#         JIRA_CLOUD_ID: ${{ secrets.JIRA_CLOUD_ID }}
+#         JIRA_CLIENT_ID: ${{ secrets.JIRA_CLIENT_ID }}
+#         JIRA_CLIENT_SECRET: ${{ secrets.JIRA_CLIENT_SECRET }}
 #       permissions:
 #         pull-requests: write
 #         issues: write
@@ -41,134 +46,284 @@ on:
         default: 'https://issues.redhat.com/browse'
         description: "Base URL for Jira ticket links"
 
+    secrets:
+      JIRA_CLOUD_ID:
+        required: false
+        description: "Atlassian Cloud site ID for Jira API requests"
+      JIRA_CLIENT_ID:
+        required: false
+        description: "Atlassian service account OAuth client ID"
+      JIRA_CLIENT_SECRET:
+        required: false
+        description: "Atlassian service account OAuth client secret"
+
+# Serialize PR refreshes so a queued run collects fresh data after the prior run.
+# Comment edits use a separate group to keep checkbox handling independent.
+concurrency:
+  group: pr-welcome-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: false
+
 jobs:
-  # -----------------------------------------------------------------------
-  # Welcome comment — posted once when a non-draft PR is opened
-  # -----------------------------------------------------------------------
-  welcome-comment:
+  collect-tickets:
     if: >-
       github.event_name == 'pull_request_target'
-      && (github.event.action == 'opened' || github.event.action == 'ready_for_review')
-      && !github.event.pull_request.draft
+      && contains(fromJSON('["opened", "ready_for_review", "edited", "synchronize", "reopened"]'), github.event.action)
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      enabled: ${{ steps.collect.outputs.enabled }}
+      tickets: ${{ steps.collect.outputs.tickets }}
+      title: ${{ steps.collect.outputs.title }}
+      url: ${{ steps.collect.outputs.url }}
+      author: ${{ steps.collect.outputs.author }}
+    steps:
+      - name: 🔍 Collect Jira tickets from the latest PR
+        id: collect
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          SKIP_AUTHORS_JSON: ${{ inputs.skip-authors }}
+          JIRA_TICKET_PREFIX: ${{ inputs.jira-ticket-prefix }}
+        with:
+          script: |
+            const skipAuthors = JSON.parse(process.env.SKIP_AUTHORS_JSON || '[]');
+            if (!Array.isArray(skipAuthors) || !skipAuthors.every(a => typeof a === 'string')) {
+              throw new Error('skip-authors must be a JSON array of usernames');
+            }
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo, pull_number: context.payload.pull_request.number,
+            });
+            if (pr.state !== 'open' || pr.draft || skipAuthors.includes(pr.user.login)) {
+              core.info('Skipping closed/draft PR or excluded author');
+              return;
+            }
+
+            const tickets = new Set();
+            const prefix = process.env.JIRA_TICKET_PREFIX || '';
+            if (prefix) {
+              const pattern = new RegExp(`(?<![A-Z0-9_])((?:${prefix})-\\d+)(?![A-Z0-9_])`, 'gi');
+              const commits = await github.paginate(github.rest.pulls.listCommits, {
+                ...context.repo, pull_number: pr.number, per_page: 100,
+              });
+              for (const text of [pr.title, pr.body, ...commits.map(c => c.commit.message)]) {
+                for (const match of (text || '').matchAll(pattern)) {
+                  tickets.add(match[1].toUpperCase());
+                }
+              }
+            }
+            core.setOutput('tickets', JSON.stringify([...tickets].sort()));
+            core.setOutput('title', pr.title);
+            core.setOutput('url', pr.html_url);
+            core.setOutput('author', pr.user.login);
+            core.setOutput('enabled', 'true');
+
+  welcome-comment:
+    needs: collect-tickets
+    if: needs.collect-tickets.outputs.enabled == 'true'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
       issues: write
     steps:
-      - name: 🤖 Check if author should be skipped
-        id: skip
+      - name: 💬 Create welcome and refresh Jira comment
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
-          SKIP_AUTHORS_JSON: ${{ inputs.skip-authors }}
-        with:
-          script: |
-            const raw = process.env.SKIP_AUTHORS_JSON || '[]';
-            const skipAuthors = JSON.parse(raw);
-            if (!Array.isArray(skipAuthors)) {
-              core.setFailed('skip-authors must be a JSON array');
-              return;
-            }
-            const author = context.payload.pull_request.user.login;
-            const skip = skipAuthors.includes(author);
-            if (skip) {
-              core.info(`Skipping welcome comment for author: ${author}`);
-            }
-            core.setOutput('skip', skip);
-
-      - name: 🔍 Check for existing welcome comment
-        if: steps.skip.outputs.skip != 'true'
-        id: check
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
-        with:
-          script: |
-            const comments = await github.paginate(
-              github.rest.issues.listComments,
-              {
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: context.payload.pull_request.number,
-                per_page: 100,
-              }
-            );
-            const exists = comments.some(c => c.body.includes('<!-- pr-welcome-bot -->'));
-            core.setOutput('exists', exists);
-
-      - name: 💬 Post welcome comment
-        if: steps.skip.outputs.skip != 'true' && steps.check.outputs.exists != 'true'
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
-        env:
+          JIRA_TICKETS_JSON: ${{ needs.collect-tickets.outputs.tickets }}
+          PR_AUTHOR: ${{ needs.collect-tickets.outputs.author }}
           JIRA_TICKET_PREFIX: ${{ inputs.jira-ticket-prefix }}
           JIRA_BASE_URL: ${{ inputs.jira-base-url }}
         with:
           script: |
-            const author = context.payload.pull_request.user.login;
-            const ticketPrefix = process.env.JIRA_TICKET_PREFIX || '';
-            const jiraBaseUrl = process.env.JIRA_BASE_URL || 'https://issues.redhat.com/browse';
+            const issue_number = context.payload.pull_request.number;
+            const marker = '<!-- pr-welcome-bot -->';
+            const start = '<!-- pr-welcome-jira-start -->';
+            const end = '<!-- pr-welcome-jira-end -->';
+            const heading = '### 🔗 Jira Tickets';
+            const tickets = JSON.parse(process.env.JIRA_TICKETS_JSON);
+            const jiraBaseUrl = process.env.JIRA_BASE_URL.replace(/\/+$/, '');
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number, per_page: 100,
+            });
+            const existing = comments.find(c => c.user.login === 'github-actions[bot]' && c.body?.includes(marker));
+            // Never rewrite the interactive comment: a refresh could overwrite a
+            // checkbox edit between a GET and PATCH, even after a second GET.
+            if (!existing) {
+              const lines = [
+                marker,
+                `Thanks for your contribution, @${process.env.PR_AUTHOR}! 🎉`,
+                '',
+                'If any of the following apply, check the box — the matching label will be added automatically. Uncheck to remove it.',
+                '',
+                '- [ ] **Work in progress** — PR is not ready for review (`auto-label/work-in-progress`)',
+                "- [ ] **Hold** — PR can't be merged, shouldn't be reviewed (`auto-label/on-hold`)",
+              ];
+              await github.rest.issues.createComment({
+                ...context.repo, issue_number, body: lines.join('\n'),
+              });
+            }
 
-            const lines = [
-              '<!-- pr-welcome-bot -->',
-              `Thanks for your contribution, @${author}! 🎉`,
-              '',
-              'If any of the following apply, check the box — the matching label will be added automatically. Uncheck to remove it.',
-              '',
-              '- [ ] **Work in progress** — PR is not ready for review (`auto-label/work-in-progress`)',
-              '- [ ] **Hold** — PR can\'t be merged, shouldn\'t be reviewed (`auto-label/on-hold`)',
-            ];
+            const jiraMarker = '<!-- pr-welcome-jira-bot -->';
+            const jiraComment = comments.find(c => c.user.login === 'github-actions[bot]' && c.body?.includes(jiraMarker));
+            const body = jiraComment?.body || '';
 
-            if (ticketPrefix) {
-              const pattern = new RegExp(`((?:${ticketPrefix})-\\d+)`, 'gi');
-              const tickets = new Set();
+            const markedSection = /<!-- pr-welcome-jira-start -->[\s\S]*?<!-- pr-welcome-jira-end -->/;
+            // Original welcome comments had no section markers.
+            const legacySection = /^### 🔗 Jira Tickets\r?\n(?:- \[[^\r\n]+\]\([^\r\n)]+\)(?: \(removed\))?|_No Jira tickets found[^\r\n]*_)(?:\r?\n- \[[^\r\n]+\]\([^\r\n)]+\)(?: \(removed\))?)*/m;
+            // Seed historical links from the old combined comment only once.
+            // Leave that comment untouched so migration cannot reset checkboxes.
+            const history = jiraComment ? body : existing?.body || '';
+            const previousSection = history.match(markedSection)?.[0] || history.match(legacySection)?.[0] || '';
+            const current = new Set(tickets);
+            const links = new Map();
+            for (const match of previousSection.matchAll(/^- \[([A-Z][A-Z0-9_]*-\d+)\]\(([^\r\n)]+)\)(?: \(removed\))?\r?$/gmi)) {
+              links.set(match[1].toUpperCase(), match[2]);
+            }
+            for (const ticket of tickets) links.set(ticket, `${jiraBaseUrl}/${ticket}`);
+            const section = process.env.JIRA_TICKET_PREFIX ? [
+              start, heading,
+              ...(links.size
+                ? [...links].sort(([a], [b]) => a.localeCompare(b)).map(([ticket, url]) =>
+                    `- [${ticket}](${url})${current.has(ticket) ? '' : ' (removed)'}`)
+                : ['_No Jira tickets found in the PR title, description, or commit messages._']),
+              end,
+            ].join('\n') : '';
 
-              // Extract from PR title
-              const title = context.payload.pull_request.title || '';
-              for (const match of title.matchAll(pattern)) {
-                tickets.add(match[1].toUpperCase());
+            if (jiraComment) {
+              const updated = body.includes(start) && body.includes(end)
+                ? body.replace(markedSection, () => section)
+                : section ? `${body}\n\n${section}` : body;
+              if (updated !== body) {
+                await github.rest.issues.updateComment({
+                  ...context.repo, comment_id: jiraComment.id, body: updated,
+                });
               }
+            } else if (section) {
+              await github.rest.issues.createComment({
+                ...context.repo, issue_number, body: `${jiraMarker}\n${section}`,
+              });
+            }
 
-              // Extract from PR body
-              const prBody = context.payload.pull_request.body || '';
-              for (const match of prBody.matchAll(pattern)) {
-                tickets.add(match[1].toUpperCase());
-              }
+  sync-jira:
+    needs: collect-tickets
+    if: needs.collect-tickets.outputs.enabled == 'true' && inputs.jira-ticket-prefix != ''
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 15
+    steps:
+      - name: 🔗 Link PR to Jira tickets
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          JIRA_CLOUD_ID: ${{ secrets.JIRA_CLOUD_ID }}
+          JIRA_CLIENT_ID: ${{ secrets.JIRA_CLIENT_ID }}
+          JIRA_CLIENT_SECRET: ${{ secrets.JIRA_CLIENT_SECRET }}
+          JIRA_TICKETS_JSON: ${{ needs.collect-tickets.outputs.tickets }}
+          PR_TITLE: ${{ needs.collect-tickets.outputs.title }}
+          PR_URL: ${{ needs.collect-tickets.outputs.url }}
+        with:
+          script: |
+            const settings = ['JIRA_CLOUD_ID', 'JIRA_CLIENT_ID', 'JIRA_CLIENT_SECRET'];
+            if (settings.some(name => !process.env[name]?.trim())) {
+              const message = 'Jira linking skipped: credentials are missing or incomplete.';
+              core.warning(message);
+              await core.summary.addRaw(message).write();
+              return;
+            }
+            const tickets = JSON.parse(process.env.JIRA_TICKETS_JSON);
+            if (!tickets.length) {
+              core.info('No Jira tickets to link');
+              return;
+            }
+            const cloudId = (process.env.JIRA_CLOUD_ID || '').trim();
+            if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cloudId)) {
+              throw new Error('JIRA_CLOUD_ID must be a valid Atlassian Cloud site ID');
+            }
+            const tokenResponse = await fetch('https://auth.atlassian.com/oauth/token', {
+              method: 'POST',
+              redirect: 'error',
+              signal: AbortSignal.timeout(20000),
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+              body: new URLSearchParams({
+                grant_type: 'client_credentials',
+                client_id: process.env.JIRA_CLIENT_ID,
+                client_secret: process.env.JIRA_CLIENT_SECRET,
+              }).toString(),
+            });
+            if (!tokenResponse.ok) {
+              throw new Error(`Jira OAuth token exchange failed: HTTP ${tokenResponse.status}`);
+            }
+            const token = await tokenResponse.json();
+            if (typeof token.access_token === 'string' && token.access_token) {
+              core.setSecret(token.access_token);
+            }
+            if (typeof token.access_token !== 'string' || !token.access_token.trim()
+                || token.token_type?.toLowerCase() !== 'bearer') {
+              throw new Error('Jira OAuth token response must contain an access token with Bearer token type');
+            }
+            const baseUrl = `https://api.atlassian.com/ex/jira/${cloudId}`;
+            const prUrl = process.env.PR_URL;
+            const globalId = `github:${context.repo.owner}/${context.repo.repo}:pull:${context.payload.pull_request.number}`;
+            const failures = [];
+            const linked = [];
 
-              // Extract from commit messages
-              const commits = await github.paginate(
-                github.rest.pulls.listCommits,
-                {
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  pull_number: context.payload.pull_request.number,
-                  per_page: 100,
+            async function request(path, method = 'GET', body) {
+              for (let attempt = 0; attempt < 3; attempt++) {
+                const response = await fetch(`${baseUrl}/rest/api/3${path}`, {
+                  method,
+                  redirect: 'error',
+                  signal: AbortSignal.timeout(20000),
+                  headers: {
+                    Authorization: `Bearer ${token.access_token}`,
+                    Accept: 'application/json',
+                    'Content-Type': 'application/json',
+                  },
+                  ...(body ? { body: JSON.stringify(body) } : {}),
+                });
+                if ((response.status === 429 || response.status >= 500) && attempt < 2) {
+                  const retryAfter = Number(response.headers.get('retry-after')) || 2 ** attempt;
+                  await response.body?.cancel();
+                  await new Promise(resolve => setTimeout(resolve, Math.min(30, Math.max(1, retryAfter)) * 1000));
+                  continue;
                 }
-              );
-              for (const commit of commits) {
-                const msg = commit.commit.message || '';
-                for (const match of msg.matchAll(pattern)) {
-                  tickets.add(match[1].toUpperCase());
-                }
-              }
-
-              // Build Jira section
-              lines.push('');
-              lines.push('### 🔗 Jira Tickets');
-              if (tickets.size > 0) {
-                const sorted = [...tickets].sort();
-                for (const ticket of sorted) {
-                  lines.push(`- [${ticket}](${jiraBaseUrl}/${ticket})`);
-                }
-              } else {
-                lines.push('_No Jira tickets found in the PR title, description, or commit messages._');
+                return response;
               }
             }
 
-            const body = lines.join('\n');
-
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.payload.pull_request.number,
-              body,
-            });
+            for (const ticket of tickets) {
+              const path = `/issue/${encodeURIComponent(ticket)}/remotelink`;
+              try {
+                const existing = await request(path);
+                if (existing.status === 404) {
+                  core.warning(`${ticket}: ticket was not found or is not visible to the service account`);
+                  continue;
+                }
+                if (!existing.ok) throw new Error(`reading links returned HTTP ${existing.status}`);
+                const links = await existing.json();
+                // Adopt links created by the old workflow, which had no globalId.
+                const legacy = links.find(link => link.object?.url === prUrl && !link.globalId);
+                const payload = {
+                  globalId,
+                  object: {
+                    url: prUrl,
+                    title: `PR #${context.payload.pull_request.number}: ${process.env.PR_TITLE}`,
+                    icon: { url16x16: 'https://github.com/favicon.ico' },
+                  },
+                };
+                const hasGlobalId = links.some(link => link.globalId === globalId);
+                const response = legacy && !hasGlobalId
+                  ? await request(`${path}/${legacy.id}`, 'PUT', payload)
+                  : await request(path, 'POST', payload);
+                if (!response.ok) throw new Error(`writing link returned HTTP ${response.status}`);
+                linked.push(ticket);
+                core.info(`Linked ${ticket} to PR #${context.payload.pull_request.number}`);
+              } catch (error) {
+                failures.push(ticket);
+                core.error(`${ticket}: ${error.message}`);
+              }
+            }
+            await core.summary
+              .addRaw(`Jira links updated: ${linked.join(', ') || 'none'}.`)
+              .write();
+            if (failures.length) core.setFailed(`Jira linking failed for: ${failures.join(', ')}`);
 
   # -----------------------------------------------------------------------
   # Label sync — adds/removes labels when checkboxes are toggled

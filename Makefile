@@ -4,7 +4,7 @@
 # Local testing with act-cli
 # =============================================================================
 
-.PHONY: help test test-verbose clean check-act
+.PHONY: help test test-verbose test-pr-welcome clean check-act
 
 # Default target
 help:
@@ -12,6 +12,7 @@ help:
 	@echo ""
 	@echo "Usage:"
 	@echo "  make test            Run test workflow via act (dry-run mode, no npm publish)"
+	@echo "  make test-pr-welcome Run welcome/Jira tests locally (Node.js 20+, no credentials)"
 	@echo "  make test-verbose   Run test workflow with verbose output"
 	@echo "  make clean           Remove generated artifacts"
 	@echo "  make check-act       Verify act-cli is installed"
@@ -70,3 +71,7 @@ clean:
 	rm -rf generated-client/
 	rm -rf .act/
 	@echo "✅ Cleanup complete"
+
+# Run the inline PR welcome scripts against mocked GitHub and Jira APIs.
+test-pr-welcome:
+	node --test ci/pr-welcome.test.cjs
