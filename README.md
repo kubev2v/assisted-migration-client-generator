@@ -207,6 +207,140 @@ jobs:
 
 ---
 
+### 4. PR Welcome and Jira Linking
+
+**Path:** `.github/workflows/pr-welcome.yml`
+
+Posts one welcome comment on non-draft PRs, with checkboxes that manage
+`auto-label/work-in-progress` and `auto-label/on-hold`. A separate bot comment
+lists Jira tickets and refreshes when the PR title, description, or commits
+change. Refreshes never rewrite the interactive welcome comment, so concurrent
+checkbox edits cannot be overwritten. Draft PRs, closed PRs, and configured
+skipped authors are ignored. PR discussion comments are not scanned for tickets.
+
+For existing combined welcome/Jira comments, the first refresh copies historical
+ticket links into the separate Jira comment. The original comment, including its
+old ticket list, remains unchanged to protect checkbox edits during migration.
+Subsequent ticket updates appear only in the separate Jira comment.
+
+When Jira credentials are available, the same workflow adds a remote link to the
+PR on every referenced Jira ticket. It rescans all references on each run;
+repeated runs update the same link, including its title, without duplicates.
+Existing links from the retired Jira PR Sync workflow are adopted. Removing a
+ticket reference keeps its link in the Jira comment and appends `(removed)`:
+
+```markdown
+- [OMA-123](https://redhat.atlassian.net/browse/OMA-123) (removed)
+```
+
+A ticket is marked removed only when it is absent from the PR title,
+description, and commit messages. Mentioning it again clears the marker. The
+historical link in Jira is preserved, and the PR description is not modified.
+These are Jira remote links, rather than entries in the Development panel.
+
+#### Usage
+
+Add or update `.github/workflows/pr-welcome.yml` in each consuming repository:
+
+```yaml
+name: PR Welcome
+
+on:
+  pull_request_target:
+    types: [opened, ready_for_review, edited, synchronize, reopened]
+  issue_comment:
+    types: [edited]
+
+jobs:
+  welcome:
+    uses: kubev2v/migration-planner-workflows/.github/workflows/pr-welcome.yml@main
+    with:
+      skip-authors: '["dependabot[bot]"]'
+      jira-ticket-prefix: 'OMA'
+      jira-base-url: 'https://redhat.atlassian.net/browse'
+    secrets:
+      JIRA_CLOUD_ID: ${{ secrets.JIRA_CLOUD_ID }}
+      JIRA_CLIENT_ID: ${{ secrets.JIRA_CLIENT_ID }}
+      JIRA_CLIENT_SECRET: ${{ secrets.JIRA_CLIENT_SECRET }}
+    permissions:
+      pull-requests: write
+      issues: write
+```
+
+`edited` handles PR title and description changes; `synchronize` handles new or
+amended commits. The `issue_comment` trigger is only for welcome checkboxes.
+Existing callers must add the new PR activity types to receive refreshes.
+
+#### Inputs
+
+| Input | Default | Description |
+| ----- | ------- | ----------- |
+| `skip-authors` | `[]` | JSON array of GitHub usernames to ignore |
+| `jira-ticket-prefix` | `OMA` | Ticket prefix regex, e.g. `OMA` or `OMA\|MTV`; empty disables ticket scanning and Jira linking |
+| `jira-base-url` | `https://issues.redhat.com/browse` | Base URL used for ticket links in the Jira comment |
+
+#### Optional Jira Cloud service account credentials
+
+Configure these as GitHub Actions repository secrets, or organization secrets
+restricted to the consuming repositories, and pass them explicitly as above:
+
+| Secret | Value |
+| ------ | ----- |
+| `JIRA_CLOUD_ID` | Atlassian Cloud site ID |
+| `JIRA_CLIENT_ID` | Service account OAuth Client ID |
+| `JIRA_CLIENT_SECRET` | Service account OAuth Client Secret |
+
+Pass all three settings as secrets as shown above. The Cloud ID identifies the
+Jira site and is stored alongside the OAuth credentials. The `jira-base-url`
+input only controls ticket links in the Jira comment and is not the API
+endpoint.
+
+The workflow uses Atlassian's [service account OAuth client credentials flow](https://support.atlassian.com/user-management/docs/create-oauth-2-0-credential-for-service-accounts):
+it exchanges the Client ID and Client Secret at `https://auth.atlassian.com/oauth/token`
+with `grant_type=client_credentials`. The returned access token is masked in
+logs and used as a Bearer token against
+`https://api.atlassian.com/ex/jira/<cloudId>/rest/api/3`. No email, API token, or
+`acli` is used. The Jira job has a 15-minute timeout, within the documented
+60-minute token lifetime, and obtains a fresh token on every run.
+
+Give the OAuth credential the classic scopes `read:jira-work` and
+`write:jira-work`. Alternatively, the granular scopes needed for the
+[remote link API](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-remote-links/)
+are `read:issue.remote-link:jira`, `read:status:jira`, `write:issue:jira`, and
+`write:issue.remote-link:jira`. The service account also needs **Browse Projects**
+and **Link Issues** permissions for the referenced tickets, plus access through
+any applicable issue security restrictions. Jira Data Center authentication is
+not supported by this workflow.
+
+If any of the three secrets is missing or empty, Jira linking skips with a warning in
+the logs and job summary. Welcome comments, Jira ticket lists, and checkbox
+labels still work. The secrets mapping can be omitted entirely to disable Jira
+writes. With all secrets supplied, an invalid `JIRA_CLOUD_ID` or a
+failed token exchange, fails the Jira job visibly. An empty ticket list avoids
+the token exchange. A blank `jira-ticket-prefix` disables scanning and linking.
+
+HTTP 401/403 and other linking failures fail the Jira job visibly, while the
+welcome comment and checkbox jobs remain independent. HTTP 404 produces a
+warning for the unavailable ticket and processing continues. Jira API rate limits and
+server errors are retried up to three total attempts. No Jira issue status,
+description, or comments are modified, and the PR description is not rewritten.
+
+The workflow reads PR metadata through GitHub's API. It never checks out or
+executes PR code in the privileged `pull_request_target` context. Jira secrets
+are scoped to the Jira step. Prefer a dedicated service account with access only
+to the intended projects. Callers using the old standalone Jira PR Sync workflow
+should migrate to this workflow before updating their reusable workflow ref.
+
+#### Local validation
+
+```bash
+make test-pr-welcome
+```
+
+Requires Node.js 20 or newer. Runs the actual inline scripts against mocked
+GitHub and Jira APIs; no credentials or external writes are needed. The existing
+`test.yml` CI workflow runs the same tests.
+
 ## Local Development
 
 ### Testing the OpenAPI Client Generator with act-cli

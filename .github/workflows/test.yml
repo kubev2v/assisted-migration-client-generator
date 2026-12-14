@@ -37,6 +37,21 @@ env:
   TEST_PACKAGE_VERSION: "0.0.7"
 
 jobs:
+  test-pr-welcome:
+    name: Test PR Welcome and Jira Linking
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: 📥 Checkout workflow tests
+        uses: actions/checkout@v6
+      - name: 🔧 Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: 🧪 Test PR welcome and Jira linking
+        run: make test-pr-welcome
+
   test-generation:
     name: Test Client Generation
     uses: ./.github/workflows/generate-and-publish.yml
